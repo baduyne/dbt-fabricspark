@@ -98,7 +98,7 @@ class FabricSparkCredentials(Credentials):
     # FIFO inside the default Spark scheduling pool.
     # Has no effect in local mode (livy_mode=local).
     high_concurrency: bool = True
-
+    threads: Optional[int] = None
     # Livy session stability settings
     http_timeout: int = 120  # seconds for each HTTP request to Fabric API
     session_start_timeout: int = 600  # max seconds to wait for session start (10 min)

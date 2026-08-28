@@ -246,16 +246,37 @@ class FabricSparkConnectionManager(SQLConnectionManager):
                 if creds.method == FabricSparkConnectionMethod.LIVY:
                     thread_id = cls.get_thread_identifier()
                     use_hc = creds.high_concurrency and not creds.is_local_mode
-                    if thread_id not in cls.connection_managers:
-                        cls.connection_managers[thread_id] = (
-                            HighConcurrencySessionManager() if use_hc else LivySessionManager()
-                        )
-                    raw_handle = cls.connection_managers[thread_id].connect(creds)
-                    handle = (
-                        HighConcurrencyConnectionWrapper(raw_handle)
-                        if use_hc
-                        else LivySessionConnectionWrapper(raw_handle)
-                    )
+
+                    if use_hc:
+                        with cls._pool_lock:
+                            if thread_id not in cls.connection_managers:
+                                # Reclaim REPLs from terminated threads (e.g. ThreadPool)
+                                if not cls._unbound_managers:
+                                    active_thread_ids = {t.ident for t in threading.enumerate()}
+                                    dead_ids = [
+                                        tid
+                                        for tid in list(cls.connection_managers.keys())
+                                        if tid not in active_thread_ids
+                                    ]
+                                    for did in dead_ids:
+                                        cls._unbound_managers.append(
+                                            cls.connection_managers.pop(did)
+                                        )
+
+                                # Assign reclaimed REPL to the new thread
+                                if cls._unbound_managers:
+                                    cls.connection_managers[thread_id] = cls._unbound_managers.pop()
+                                else:
+                                    cls.connection_managers[thread_id] = HighConcurrencySessionManager()
+
+                        raw_handle = cls.connection_managers[thread_id].connect(creds)
+                        handle = HighConcurrencyConnectionWrapper(raw_handle)
+                    else:
+                        if thread_id not in cls.connection_managers:
+                            cls.connection_managers[thread_id] = LivySessionManager()
+                        raw_handle = cls.connection_managers[thread_id].connect(creds)
+                        handle = LivySessionConnectionWrapper(raw_handle)
+
                     connection.state = ConnectionState.OPEN
 
                 else:
@@ -330,12 +351,20 @@ class FabricSparkConnectionManager(SQLConnectionManager):
         underlying Livy session stays warm for the next invocation (mirroring
         the singleton backend); the manager itself handles that distinction.
         """
-        for manager in self.connection_managers.values():
-            try:
-                manager.disconnect()
-            except Exception as ex:
-                logger.debug(f"connection manager disconnect raised: {ex}")
-        self.connection_managers.clear()
+        with FabricSparkConnectionManager._pool_lock:
+            for manager in list(FabricSparkConnectionManager.connection_managers.values()):
+                try:
+                    manager.disconnect()
+                except Exception as ex:
+                    logger.debug(f"connection manager disconnect raised: {ex}")
+            FabricSparkConnectionManager.connection_managers.clear()
+
+            for manager in FabricSparkConnectionManager._unbound_managers:
+                try:
+                    manager.disconnect()
+                except Exception as ex:
+                    logger.debug(f"unbound connection manager disconnect raised: {ex}")
+            FabricSparkConnectionManager._unbound_managers.clear()
 
     @classmethod
     def close(cls, connection) -> None:
